@@ -694,6 +694,42 @@ def init_strict(db):
         c.execute('CREATE TABLE IF NOT EXISTS v12_verified(post_id INTEGER PRIMARY KEY,checked REAL NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS v21_retry(url TEXT PRIMARY KEY,attempts INTEGER NOT NULL,due REAL NOT NULL)')
 
+# V29 priority rechecks
+def priority_batch(db,items,last,retries,limit=30,full=False,now=None):
+    now=time.time() if now is None else now
+    today=date.fromisoformat(india_today())
+    cutoff=(today-timedelta(days=7)).isoformat()
+    pool=dict(items)
+    urgent=[]
+    with db() as c:
+        rows=c.execute("""SELECT i.url,p.title,p.category,p.deadline,p.created,v.checked
+            FROM v11_identity i JOIN posts p ON p.id=i.post_id
+            LEFT JOIN v12_verified v ON v.post_id=p.id
+            WHERE p.published=1 AND p.demo=0 AND p.id NOT IN (SELECT post_id FROM duplicate_posts_v4)""").fetchall()
+    for url,title,cat,deadline,created,verified in rows:
+        if not allowed(url) or retries.get(url,(0,0))[1]>now:continue
+        if cat in APPLICATION_CATS:
+            if not deadline or deadline<cutoff:continue
+        elif str(created or '')[:10]<(today-timedelta(days=30)).isoformat():continue
+        # Revisit known source articles, including recent expiry, to catch date extensions.
+        # Still subject to robots, official-link checks, strict date and duplicate validation.
+        if url not in pool:pool[url]=(title,'Latest Jobs' if cat=='Bihar Jobs' else cat,url)
+        age=now-float(verified or 0)
+        if now-last.get(url,0)<1800:continue
+        near=cat in APPLICATION_CATS and deadline<=(today+timedelta(days=3)).isoformat()
+        if age>=8*3600 or (near and age>=3600):urgent.append((float(verified or 0),last.get(url,0),url))
+    if full:return select_batch(list(pool.values()),last,limit=len(pool),retries=retries,now=now)
+    chosen=[pool[x[2]] for x in sorted(urgent)[:min(8,max(1,limit//3))]]
+    used={x[2] for x in chosen}
+    # Keep new discovery separate from known URLs missing from the current index.
+    normal=select_batch([x for x in items.values() if x[2] not in used],last,limit=max(0,limit-len(chosen)),retries=retries,now=now)
+    result=[]
+    for i in range(max(len(chosen),len(normal))):
+        if i<len(chosen):result.append(chosen[i])
+        if i<len(normal):result.append(normal[i])
+    print(f'V29 RECHECK: {len(chosen)} priority; {len(normal)} normal discovery',flush=True)
+    return result[:limit]
+
 # V23 cloud scan observability
 def scan(db,full=False):
     if not LOCK.acquire(False):return False
@@ -734,7 +770,7 @@ def scan(db,full=False):
             c.execute('CREATE TABLE IF NOT EXISTS v11_identity(url TEXT PRIMARY KEY,post_id INTEGER NOT NULL UNIQUE,signature TEXT NOT NULL)')
             last=dict(c.execute('SELECT url,checked FROM v11_checked'))
             retries={r[0]:(r[1],r[2]) for r in c.execute('SELECT url,attempts,due FROM v21_retry')}
-        batch=select_batch(list(items.values()),last,limit=len(items) if full else 30,retries=retries)
+        batch=priority_batch(db,items,last,retries,limit=30,full=full)
         print(f'SCAN DISCOVERY: {len(items)} links; {len(batch)} selected',flush=True)
         started=time.monotonic(); checked_count=0
         for index,(title,cat,target) in enumerate(batch,1):

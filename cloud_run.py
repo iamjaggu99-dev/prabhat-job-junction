@@ -6,6 +6,32 @@ os.chdir(ROOT)
 os.environ['PORTAL_DB']=str(ROOT/'state.db')
 import app,exporter
 from html import escape
+# V29 visibility diagnostics: read-only, report reasons without changing publication rules.
+def visibility_report(c,today):
+    cats={'Latest Jobs','Bihar Jobs','Admissions','Scholarships','Government Schemes'}
+    tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    def ids(table,col='post_id'):
+        return {r[0] for r in c.execute(f'SELECT {col} FROM {table}')} if table in tables else set()
+    auto=ids('auto_fact_posts'); dup=ids('duplicate_posts_v4'); hold=ids('quality_hold_v10'); hidden=ids('cloud_hidden','id')
+    checked=dict(c.execute('SELECT post_id,checked FROM v12_verified')) if 'v12_verified' in tables else {}
+    now=float(c.execute("SELECT strftime('%s','now')").fetchone()[0]); old=(__import__('datetime').date.fromisoformat(today)-__import__('datetime').timedelta(days=90)).isoformat()
+    counts={}; excluded=[]
+    for pid,title,cat,deadline,created,published,demo in c.execute('SELECT id,title,category,deadline,created,published,demo FROM posts ORDER BY id'):
+        if demo:reason='demo'
+        elif not published:reason='draft'
+        elif pid in hidden:reason='manually hidden'
+        elif pid in dup:reason='duplicate'
+        elif pid in hold:reason='date conflict / quality hold'
+        elif cat in cats and (not deadline or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',deadline) or deadline<today):reason='expired or missing deadline'
+        elif cat not in cats and (not created or created[:10]<old):reason='old update'
+        elif pid in auto and pid not in checked:reason='verification absent / revoked'
+        elif pid in auto and checked[pid]<now-86400:reason='verification older than 24h'
+        else:reason='visible candidate'
+        counts[reason]=counts.get(reason,0)+1
+        if reason!='visible candidate':excluded.append((pid,reason,str(title).replace('\n',' ')[:180]))
+    print('V29 VISIBILITY COUNTS:',json.dumps(counts,ensure_ascii=True),flush=True)
+    for pid,reason,title in excluded:print(f'V29 HIDDEN: #{pid} | {reason} | {title}',flush=True)
+
 app.init()
 mode=os.environ.get('ADMIN_ACTION','scan') or 'scan'
 if mode not in {'scan','hide','restore','list','deploy'}:raise SystemExit('Invalid action')
@@ -33,6 +59,7 @@ with closing(app.db()) as c:
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:f.write('\n'.join(summary)+'\n')
     print('Visible posts:',count)
+    visibility_report(c,app.today())
     if status: print('SOURCE STATUS:',status[0],status[1],flush=True)
 if mode=='list':sys.exit(0)
 if not scan_ok:raise SystemExit('SOURCE SCAN FAILED: existing live deployment preserved; see SCAN REPORT above')
