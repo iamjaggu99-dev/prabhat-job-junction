@@ -35,6 +35,10 @@ def visibility_report(c,today):
 app.init()
 mode=os.environ.get('ADMIN_ACTION','scan') or 'scan'
 if mode not in {'scan','hide','restore','list','deploy'}:raise SystemExit('Invalid action')
+# V31 clean reset: pause scans, allow explicit deploy/list
+if mode=='scan' and (ROOT/'SCAN_PAUSED').is_file():
+    print('V31 SCAN PAUSED: clean restart pending; no import or deployment.',flush=True)
+    sys.exit(0)
 with closing(app.db()) as c:
     c.execute('CREATE TABLE IF NOT EXISTS cloud_hidden(id INTEGER PRIMARY KEY)');c.commit()
     if mode in ('hide','restore'):
