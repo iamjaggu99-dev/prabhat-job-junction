@@ -321,6 +321,13 @@ def rb_date_line(text):
     k,v=map(str.strip,text.split(':',1))
     if re.fullmatch(r'last date (?:for|of|to) (?:apply|application|registration|apply online)',k,re.I):k='Application last date'
     elif re.fullmatch(r'last date (?:for|of|to) (?:fee pay(?:ment)?|pay(?:ment)? fee)',k,re.I):k='Fee payment last date'
+    elif re.fullmatch(r'last date (?:for |of |to )?pay(?:ment)? (?:exam )?fee',k,re.I):k='Fee payment last date'
+    elif re.fullmatch(r'exam held on',k,re.I):k='Exam date'
+    # Only strip an explicit, syntactically valid clock suffix from a single exact date.
+    # The existing portal stores calendar-day deadlines; never extend the calendar date.
+    clock=re.fullmatch(r'(.+?)\s*\((?:(?:0?[1-9]|1[0-2]):[0-5]\d\s*[AP]M|(?:[01]?\d|2[0-3]):[0-5]\d)\)',v,re.I)
+    if clock and date_label(k) and re.fullmatch(r'20\d{2}-\d{1,2}-\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]20\d{2}|\d{1,2} [A-Za-z]{3,9},? 20\d{2}|[A-Za-z]{3,9} \d{1,2},? 20\d{2}',clock[1].strip()) and parse_day(clock[1]):
+        v=clock[1].strip()
     return k+': '+v
 
 
@@ -342,6 +349,16 @@ def rb_normalize(html,discovered,cat,target):
     # A legacy page may use a matching H2 instead of H1. Never choose a random sidebar heading.
     heads=[n for n in walk(root) if n.tag=='h1']
     primary=heads[0] if heads else next((n for n in walk(root) if n.tag=='h2' and cat_key(cat_for(n.text()))==cat_key(cat) and relevant_heading(n.text(),discovered) and set(re.findall(r'\b20\d{2}\b',n.text())) & set(re.findall(r'\b20\d{2}\b',discovered))),None)
+    # V33 institution heading compatibility
+    org_heading_seen=False
+    def institution_heading(text):
+        t=clean(text)
+        # Only a department name before factual sections, not a second article.
+        if len(t)>120 or re.search(r'\d|\b(?:result|admit card|answer key|syllabus|recruitment|vacancy|apply|online form|exam|admission|notification)\b',t,re.I):return False
+        pairs=[(r'\bAFCAT\b',r'(?:Career\s+)?Indian Air Force(?:\s*\(IAF\))?'),(r'\bUPSC\b|National Defence Academy',r'Union Public Service Commission(?:\s*\(UPSC\))?')]
+        if any(re.search(a,title,re.I) and re.fullmatch(b,t,re.I) for a,b in pairs):return True
+        m=re.search(r'\(([A-Z]{2,12})\)\s*$',t)
+        return bool(m and re.search(r'\b'+re.escape(m[1])+r'\b',title,re.I) and re.search(r'\b(?:commission|board|university|force|council|department|institute|bank|railway|authority)\b',t,re.I))
     def marker_node(n):
         return n.tag in ('h2','h3','h4','h5','h6','th','td','p','strong','b','span','div') and len(n.text())<=60 and rb_link_marker(n.text())
     def set_stamp(text):
@@ -369,11 +386,16 @@ def rb_normalize(html,discovered,cat,target):
                 if u and (label,u) not in seen:
                     seen.add((label,u));linkrows.append('<tr><td>'+esc(label)+'</td><td><a href="'+esc(u,quote=True)+'">'+esc(a.text()[:180])+'</a></td></tr>')
     def visit(n):
-        nonlocal started,done,in_links,section,title,stamp,got_marker
+        nonlocal started,done,in_links,section,title,stamp,got_marker,org_heading_seen
         if done or skip_node(n):return
         if n is primary:
             title=clean(n.text());started=True;return
-        if n.tag=='h1' and started:done=True;return
+        if n.tag=='h1' and started:
+            if not org_heading_seen and not section and not chunks and not got_marker and institution_heading(n.text()):
+                org_heading_seen=True
+                print('V33: institution heading accepted',flush=True)
+                return
+            done=True;return
         if not started:
             for x in n.children:
                 if isinstance(x,Node):visit(x)
@@ -971,7 +993,7 @@ def scan(db,full=False):
                 progress=f'V21: {index}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+(' | Recent: '+'; '.join(examples[-5:]) if examples else '')
                 with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),progress))
         if checked_count and not verified_count:raise ValueError('No articles passed verification in this batch; existing live deployment preserved')
-        msg=f'V32: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
+        msg=f'V33: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
     except Exception as ex:msg='Scan skipped: '+type(ex).__name__+' '+str(ex)[:300]
     finally:
         try:
