@@ -324,6 +324,14 @@ def rb_date_line(text):
     return k+': '+v
 
 
+# V32 ResultBharat layout compatibility
+def rb_heading_label(text):
+    # Ignore ornamental leading/trailing icons and punctuation, not substantive words.
+    return re.sub(r'^[^\w]+|[^\w]+$','',clean(text),flags=re.UNICODE).strip()
+
+def rb_link_marker(text):
+    return bool(re.fullmatch(r'(?:important|useful|official)\s+links?(?:\s+section)?',rb_heading_label(text),re.I))
+
 def rb_normalize(html,discovered,cat,target):
     # ResultBharat articles often append a second SEO/FAQ article. Use only the
     # primary H1 and its first structured data / Important Links block.
@@ -331,6 +339,16 @@ def rb_normalize(html,discovered,cat,target):
     if re.search(r'<title[^>]*>\s*(?:Just a moment|Access denied|Attention required|Verify you are human)',html,re.I):raise ValueError('Source challenge; no verification changed')
     root=Tree(html).root
     started=False; done=False; in_links=False; section=''; title=''; stamp=''; chunks=[]; linkrows=[]; seen=set(); got_marker=False
+    # A legacy page may use a matching H2 instead of H1. Never choose a random sidebar heading.
+    heads=[n for n in walk(root) if n.tag=='h1']
+    primary=heads[0] if heads else next((n for n in walk(root) if n.tag=='h2' and cat_key(cat_for(n.text()))==cat_key(cat) and relevant_heading(n.text(),discovered) and set(re.findall(r'\b20\d{2}\b',n.text())) & set(re.findall(r'\b20\d{2}\b',discovered))),None)
+    def marker_node(n):
+        return n.tag in ('h2','h3','h4','h5','h6','th','td','p','strong','b','span','div') and len(n.text())<=60 and rb_link_marker(n.text())
+    def set_stamp(text):
+        nonlocal stamp
+        if stamp:return
+        m=re.search(r'\b(?:Post(?:ed)?\s+Date|Post(?:ed)?\s+On|Last\s+Updated(?:\s+On)?|Updated\s+On|Date\s+Updated)\s*[:\-–]?\s*(.{1,90})',text,re.I)
+        if m:stamp=parse_day(m[1])
     def heading(n):return n.tag in ('h2','h3','h4','h5','h6')
     def put_heading(g):
         nonlocal section
@@ -349,22 +367,24 @@ def rb_normalize(html,discovered,cat,target):
                 if a.tag!='a' or re.search(r'\b(?:soon|not active|closed|expired)\b',a.text(),re.I):continue
                 u=authority_url(a.attrs.get('href',''),target)
                 if u and (label,u) not in seen:
-                    seen.add((label,u));linkrows.append('<tr><td>'+esc(label)+'</td><td><a href="'+esc(u,quote=True)+'">Open</a></td></tr>')
+                    seen.add((label,u));linkrows.append('<tr><td>'+esc(label)+'</td><td><a href="'+esc(u,quote=True)+'">'+esc(a.text()[:180])+'</a></td></tr>')
     def visit(n):
         nonlocal started,done,in_links,section,title,stamp,got_marker
         if done or skip_node(n):return
-        if n.tag=='h1':
-            if started:done=True;return
+        if n is primary:
             title=clean(n.text());started=True;return
+        if n.tag=='h1' and started:done=True;return
         if not started:
             for x in n.children:
                 if isinstance(x,Node):visit(x)
             return
+        # Important links may be a standalone heading or a merged table cell.
+        if marker_node(n):
+            if got_marker:done=True;return
+            got_marker=True;in_links=True;section='';return
         if heading(n):
-            h=n.text()
-            if re.fullmatch(r'(?:important|useful|official) links?',h,re.I):
-                if got_marker:done=True;return
-                got_marker=True;in_links=True;section='';return
+            h=rb_heading_label(n.text())
+            set_stamp(h)
             if in_links:
                 if re.search(r'faq|frequently asked|hot trends|related|why apply|latest updates',h,re.I):done=True
                 return
@@ -382,7 +402,7 @@ def rb_normalize(html,discovered,cat,target):
             cells=[x for x in n.children if isinstance(x,Node) and x.tag in ('td','th')]
             # A containing layout row must not hide the real table rows.
             if len(cells)>=2 and not any(x.tag=='tr' for cell in cells for x in list(cell.walk())[1:]):row_links(cells);return
-        if n.tag=='table' and not in_links and section and not any(x.tag=='table' for x in list(n.walk())[1:]):
+        if n.tag=='table' and not in_links and section and not any(x.tag=='table' or marker_node(x) for x in list(n.walk())[1:]):
             rows=rows_of(n)
             # Do not treat heading+lists layout tables as factual row grids.
             if rows and all(not any(x.tag in ('ul','ol','h1') or (heading(x) and section_type(x.text())) for x in cell.walk()) for r in rows for cell in r):
@@ -398,20 +418,20 @@ def rb_normalize(html,discovered,cat,target):
                 return
         if n.tag in ('li','p','div','span','td','time','small','strong','b') and not any(x.tag in ('li','p','div','table','tr','td','h1','h2','h3','h4','h5','h6','ol','ul') for x in list(n.walk())[1:]):
             t=n.text()
-            if not stamp:
-                m=re.search(r'\b(?:Post Date|Last Updated|Updated On)\s*:\s*(.{1,90})',t,re.I)
-                if m:stamp=parse_day(m[1])
+            set_stamp(t)
             if not in_links and not any(x.tag=='a' for x in n.walk()):put_line(t)
             return
         # A Post Date may be in a plain text node beside a bold label.
         if not stamp and not in_links:
             direct=clean(' '.join(x if isinstance(x,str) else x.text() for x in n.children if isinstance(x,str) or x.tag in ('b','strong','span','time')))
-            m=re.search(r'\b(?:Post Date|Last Updated|Updated On)\s*:\s*(.{1,90})',direct,re.I)
-            if m:stamp=parse_day(m[1])
+            set_stamp(direct)
         for x in n.children:
             if isinstance(x,Node):visit(x)
     visit(root)
-    if not title or not got_marker or not linkrows:raise ParseReject('ResultBharat primary heading / official link table missing')
+    if not title or not got_marker or not linkrows:
+        # Log structure only, not the source HTML or credentials.
+        print('V32 LAYOUT:', 'heading='+str(bool(title)), 'links_marker='+str(got_marker), 'official_rows='+str(len(linkrows)), 'h1='+str(len(heads)),flush=True)
+        raise ParseReject('ResultBharat primary heading / official link table missing')
     # Do not import a later exam stage from a mixed article under the wrong category.
     actual=cat_for(title) or cat
     if re.search(r'\b(?:D\.?El\.?Ed|DElEd|HTET|UPTET)\b',title,re.I) and re.search(r'apply|online form|entrance|admission',title,re.I):actual='Admissions'
@@ -951,7 +971,7 @@ def scan(db,full=False):
                 progress=f'V21: {index}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+(' | Recent: '+'; '.join(examples[-5:]) if examples else '')
                 with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),progress))
         if checked_count and not verified_count:raise ValueError('No articles passed verification in this batch; existing live deployment preserved')
-        msg=f'V30: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
+        msg=f'V32: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
     except Exception as ex:msg='Scan skipped: '+type(ex).__name__+' '+str(ex)[:300]
     finally:
         try:

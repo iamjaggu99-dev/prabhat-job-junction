@@ -1,0 +1,19 @@
+name: V32 Scanner Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prabhat-production
+  cancel-in-progress: false
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test ResultBharat without publishing or saving state
+        run: python v32_preview.py
