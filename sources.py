@@ -7,8 +7,8 @@ from urllib.robotparser import RobotFileParser
 from datetime import datetime,timezone,date,timedelta
 from collections import defaultdict
 from difflib import SequenceMatcher
-SOURCES=(('FastJobSearchers','https://www.fastjobsearchers.com/','India'),)
-HOSTS={'www.fastjobsearchers.com','fastjobsearchers.com'}
+SOURCES=(('ResultBharat','https://www.resultbharat.com/','India'),)
+HOSTS={'www.resultbharat.com','resultbharat.com'}
 AGENT='PrabhatJobJunction/21.0'
 LOCK=threading.Lock()
 APPLICATION_CATS={'Latest Jobs','Bihar Jobs','Admissions','Scholarships','Government Schemes'}
@@ -232,7 +232,7 @@ def authority_url(href,base):
         u=urlsplit(urljoin(base,href)); h=u.hostname or ''
         if u.scheme=='http' and not u.username and not u.password and u.port in (None,80):u=u._replace(scheme='https',netloc=h)
         if u.scheme!='https' or u.username or u.password or u.port not in (None,443):return ''
-        if h in HOSTS or 'resultbharat' in h:return ''
+        if h in HOSTS or 'resultbharat' in h or 'fastjobsearchers' in h:return ''
         return u.geturl() if any(h==x or h.endswith('.'+x) for x in AUTHORITY_EXTRA|{'gov.in','nic.in','ac.in'}) else ''
     except ValueError:return ''
 def allowed(url):
@@ -290,23 +290,138 @@ def cat_for(t,path=''):
         if re.search(rx,t):return c
     return ''
 SECTIONS={'current job':'Latest Jobs','admit card':'Admit Cards','result':'Results','syllabus':'Syllabus','answer key':'Answer Keys','admission':'Admissions','scholarship':'Scholarships','sarkari yojana':'Government Schemes'}
-def extract(html,source):
-    root=Tree(html).root;section='';out={}
-    for n in walk(root):
-        if n.tag in ('h2','h3','h4'):section=n.text().casefold()
+# V30 ResultBharat-only adapter. Keep existing fact/official-link/date validators.
+RB_ROOT='https://www.resultbharat.com/'
+RB_INDEXES={'index','home','result','results','admit-card','admitcard','latest-jobs','latestjobs','admission','syllabus','answer-key','answerkey','top-online-form','toponlineform','about','about-us','contact','contact-us','privacy','privacy-policy','disclaimer','terms','terms-of-use','age-calculator','agecalculator','last-date-reminder'}
+
+def rb_extract(html,source):
+    out={}
+    for n in walk(Tree(html).root):
         if n.tag!='a':continue
-        href=n.attrs.get('href',''); title=n.text(); listing_date=re.search(r'\bLast Date\s*:\s*(.+)$',title,re.I);
-        if listing_date:
-            d=parse_day(listing_date[1]); title=title[:listing_date.start()].strip();
-            if d and d<india_today():continue
-        u=urlsplit(urljoin(source[1],href));parts=[x for x in u.path.split('/') if x]
-        if not allowed(u.geturl()) or len(parts)<2 or parts[0].lower() in ('pdf','viewmore','images','image','assets','css','js','static','blog') or not re.fullmatch(r'[\w-]+(?:\.html)?',parts[-1]):continue
+        title=clean(n.text()); href=n.attrs.get('href','')
+        try:u=urlsplit(urljoin(source[1],href))
+        except ValueError:continue
+        if not allowed(u.geturl()) or u.query or not re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9_.-]*\.html',u.path,re.I):continue
+        stem=u.path[1:-5].lower().replace('_','-')
+        if stem in RB_INDEXES or not re.search(r'20\d{2}',stem+' '+title):continue
         if len(title)<12 or BAD.search(title) or re.search(r'\bsoon\b|purn(?:e|i)[a-z]*[ -]*(?:university|univ)|purneau',title,re.I):continue
-        cat=SECTIONS.get(section) or cat_for(title,u.path)
+        cat=cat_for(title)
+        if re.search(r'\b(?:D\.?El\.?Ed|DElEd|HTET|UPTET)\b',title,re.I) and re.search(r'apply|online form|entrance|admission',title,re.I):cat='Admissions'
         if not cat:continue
-        target='https://www.fastjobsearchers.com'+u.path.rstrip('/')
-        if target not in out or section in SECTIONS and section=='current job':out[target]=(title[:250],cat,target)
-    return list(out.values())
+        target=RB_ROOT.rstrip('/')+u.path
+        # A source page can be listed in several stages. Prefer an application listing,
+        # but the primary article heading and exact official action must agree later.
+        score=(cat in APPLICATION_CATS, bool(re.search(r'\b20\d{2}\b',title)),len(title))
+        if target not in out or score>out[target][0]:out[target]=(score,(title[:250],cat,target))
+    return [x[1] for x in out.values()]
+
+
+def rb_date_line(text):
+    if ':' not in text:return text
+    k,v=map(str.strip,text.split(':',1))
+    if re.fullmatch(r'last date (?:for|of|to) (?:apply|application|registration|apply online)',k,re.I):k='Application last date'
+    elif re.fullmatch(r'last date (?:for|of|to) (?:fee pay(?:ment)?|pay(?:ment)? fee)',k,re.I):k='Fee payment last date'
+    return k+': '+v
+
+
+def rb_normalize(html,discovered,cat,target):
+    # ResultBharat articles often append a second SEO/FAQ article. Use only the
+    # primary H1 and its first structured data / Important Links block.
+    from html import escape as esc
+    if re.search(r'<title[^>]*>\s*(?:Just a moment|Access denied|Attention required|Verify you are human)',html,re.I):raise ValueError('Source challenge; no verification changed')
+    root=Tree(html).root
+    started=False; done=False; in_links=False; section=''; title=''; stamp=''; chunks=[]; linkrows=[]; seen=set(); got_marker=False
+    def heading(n):return n.tag in ('h2','h3','h4','h5','h6')
+    def put_heading(g):
+        nonlocal section
+        if g!=section:chunks.append('<h3>'+esc(g)+'</h3>');section=g
+    def put_line(t):
+        t=clean(t)
+        if not t or BAD.search(t):return
+        if not stamp and re.search(r'\b(?:Post Date|Last Updated|Updated On)\s*:',t,re.I):return
+        if section and len(t)<=1500:chunks.append('<p>'+esc(rb_date_line(t) if section=='Important dates' else t)+'</p>')
+    def row_links(cells):
+        if len(cells)<2:return
+        label=cells[0].text()
+        if not safe_fact(label) or re.search(r'\b(?:soon|not active|closed|expired)\b',label,re.I):return
+        for cell in cells[1:]:
+            for a in walk(cell):
+                if a.tag!='a' or re.search(r'\b(?:soon|not active|closed|expired)\b',a.text(),re.I):continue
+                u=authority_url(a.attrs.get('href',''),target)
+                if u and (label,u) not in seen:
+                    seen.add((label,u));linkrows.append('<tr><td>'+esc(label)+'</td><td><a href="'+esc(u,quote=True)+'">Open</a></td></tr>')
+    def visit(n):
+        nonlocal started,done,in_links,section,title,stamp,got_marker
+        if done or skip_node(n):return
+        if n.tag=='h1':
+            if started:done=True;return
+            title=clean(n.text());started=True;return
+        if not started:
+            for x in n.children:
+                if isinstance(x,Node):visit(x)
+            return
+        if heading(n):
+            h=n.text()
+            if re.fullmatch(r'(?:important|useful|official) links?',h,re.I):
+                if got_marker:done=True;return
+                got_marker=True;in_links=True;section='';return
+            if in_links:
+                if re.search(r'faq|frequently asked|hot trends|related|why apply|latest updates',h,re.I):done=True
+                return
+            g=section_type(h)
+            if g and g!='Important links':
+                # Normalize heading names to the old parser's accepted headings.
+                if g=='Eligibility':g='Eligibility'
+                put_heading(g)
+                if g=='Vacancy details' and re.search(r'\btotal\b',h,re.I):
+                    m=re.search(r'\btotal\s+(?:vacanc\w*|posts?|seats?)\s*:?\s*([\d,]+)',h,re.I)
+                    if m:put_line(m[1])
+            elif re.search(r'faq|hot trends|related jobs|top online form',h,re.I):section=''
+            return
+        if n.tag=='tr' and in_links:
+            cells=[x for x in n.children if isinstance(x,Node) and x.tag in ('td','th')]
+            # A containing layout row must not hide the real table rows.
+            if len(cells)>=2 and not any(x.tag=='tr' for cell in cells for x in list(cell.walk())[1:]):row_links(cells);return
+        if n.tag=='table' and not in_links and section and not any(x.tag=='table' for x in list(n.walk())[1:]):
+            rows=rows_of(n)
+            # Do not treat heading+lists layout tables as factual row grids.
+            if rows and all(not any(x.tag in ('ul','ol','h1') or (heading(x) and section_type(x.text())) for x in cell.walk()) for r in rows for cell in r):
+                rendered=[]
+                for r in rows:
+                    if any(x.tag=='a' for cell in r for x in cell.walk()):continue
+                    vals=[cell.text() for cell in r]
+                    if len(vals)<2:continue
+                    if section=='Important dates' and len(vals)==2:
+                        vals=rb_date_line(vals[0]+': '+vals[1]).split(': ',1)
+                    rendered.append('<tr>'+''.join('<'+('th' if cell.tag=='th' else 'td')+'>'+esc(v)+'</'+('th' if cell.tag=='th' else 'td')+'>' for cell,v in zip(r,vals))+'</tr>')
+                if rendered:chunks.append('<table>'+''.join(rendered)+'</table>')
+                return
+        if n.tag in ('li','p','div','span','td','time','small','strong','b') and not any(x.tag in ('li','p','div','table','tr','td','h1','h2','h3','h4','h5','h6','ol','ul') for x in list(n.walk())[1:]):
+            t=n.text()
+            if not stamp:
+                m=re.search(r'\b(?:Post Date|Last Updated|Updated On)\s*:\s*(.{1,90})',t,re.I)
+                if m:stamp=parse_day(m[1])
+            if not in_links and not any(x.tag=='a' for x in n.walk()):put_line(t)
+            return
+        # A Post Date may be in a plain text node beside a bold label.
+        if not stamp and not in_links:
+            direct=clean(' '.join(x if isinstance(x,str) else x.text() for x in n.children if isinstance(x,str) or x.tag in ('b','strong','span','time')))
+            m=re.search(r'\b(?:Post Date|Last Updated|Updated On)\s*:\s*(.{1,90})',direct,re.I)
+            if m:stamp=parse_day(m[1])
+        for x in n.children:
+            if isinstance(x,Node):visit(x)
+    visit(root)
+    if not title or not got_marker or not linkrows:raise ParseReject('ResultBharat primary heading / official link table missing')
+    # Do not import a later exam stage from a mixed article under the wrong category.
+    actual=cat_for(title) or cat
+    if re.search(r'\b(?:D\.?El\.?Ed|DElEd|HTET|UPTET)\b',title,re.I) and re.search(r'apply|online form|entrance|admission',title,re.I):actual='Admissions'
+    if cat_key(actual)!=cat_key(cat):raise ParseReject('Listing and primary article category disagree')
+    # The existing validator consumes a scoped normalized DOM, never the original article HTML.
+    return '<h1>'+esc(title)+'</h1><div class="post-date">'+esc(stamp)+'</div><div class="job-body"><div class="job-main">'+''.join(chunks)+'</div><div class="job-footer"><h3>'+esc(title)+'</h3><table class="job-table-link">'+''.join(linkrows)+'</table></div></div>'
+
+
+def extract(html,source):
+    return rb_extract(html,source)
 
 def section_type(h):
     h=h.casefold()
@@ -430,6 +545,7 @@ def bihar_eligibility(state,lines):
     return 'check'
 
 def facts(html,discovered,cat,target):
+    html=rb_normalize(html,discovered,cat,target)
     root=Tree(html).root; heads=[n.text() for n in walk(root) if n.tag=='h1']
     if len(heads)!=1:raise ParseReject(f"Expected one article heading; found {len(heads)}")
     title=re.sub(r'\s+(?:https?://)?(?:[a-z0-9-]+\.)+(?:in|com|org|gov)(?:/\S*)?\s*$','',heads[0],flags=re.I).strip()
@@ -758,12 +874,6 @@ def scan(db,full=False):
             robot.parse([])
         if not robot.can_fetch(AGENT,url):raise ValueError('Source does not permit scan')
         items={x[2]:x for x in extract(fetch(url),SOURCES[0])}
-        current=urljoin(url,'/current-job')
-        if robot.can_fetch(AGENT,current):
-            try:
-                time.sleep(max(2,robot.crawl_delay(AGENT) or 0, (robot.request_rate(AGENT).seconds / max(1,robot.request_rate(AGENT).requests)) if robot.request_rate(AGENT) else 0))
-                job_items={x[2]:x for x in extract(fetch(current),SOURCES[0])};items={**job_items,**{k:v for k,v in items.items() if k not in job_items}}
-            except Exception:reject('jobs index unavailable')
         if not items:raise ValueError('No article links found or source blocked')
         with db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS v11_checked(url TEXT PRIMARY KEY,checked REAL)')
@@ -772,7 +882,7 @@ def scan(db,full=False):
             retries={r[0]:(r[1],r[2]) for r in c.execute('SELECT url,attempts,due FROM v21_retry')}
         batch=priority_batch(db,items,last,retries,limit=30,full=full)
         print(f'SCAN DISCOVERY: {len(items)} links; {len(batch)} selected',flush=True)
-        started=time.monotonic(); checked_count=0
+        started=time.monotonic(); checked_count=0; verified_count=0
         for index,(title,cat,target) in enumerate(batch,1):
             if not full and time.monotonic()-started>=150:
                 print('SCAN BUDGET: remaining articles deferred to future rotating batches',flush=True);break
@@ -792,13 +902,13 @@ def scan(db,full=False):
                         diagnostic.append((target,title,cat,str(exc),html))
                     with db() as c:
                         c.execute('INSERT OR REPLACE INTO v11_checked VALUES(?,?)',(target,time.time()))
-                        c.execute('DELETE FROM v12_verified WHERE post_id IN (SELECT post_id FROM v11_identity WHERE url=?)',(target,))
-                    clear_retry(target);reject(str(exc),title);continue
+                        if str(exc).startswith(('Application outside active window','Exam date already passed')):
+                            c.execute('DELETE FROM v12_verified WHERE post_id IN (SELECT post_id FROM v11_identity WHERE url=?)',(target,))
+                    schedule_retry(target);reject(str(exc),title);continue
                 if data:
                     if not check(data['apply_url']):
                         with db() as c:
                             c.execute('INSERT OR REPLACE INTO v11_checked VALUES(?,?)',(target,time.time()))
-                            c.execute('DELETE FROM v12_verified WHERE post_id IN (SELECT post_id FROM v11_identity WHERE url=?)',(target,))
                         schedule_retry(target)
                         reject('Official action link not reachable: '+str(urlsplit(data['apply_url']).hostname),title);continue
                     for field in ('notice_url','official_url'):
@@ -814,6 +924,15 @@ def scan(db,full=False):
                         reject('missing facts, inactive dates or conflicting fields',title);continue
                     sig=lambda p:hashlib.sha256(json.dumps([p[k] for k in data],ensure_ascii=False).encode()).hexdigest()
                     if ref and not row:reject('previously deleted',title);continue
+                    if not ref:
+                        peers=[p for p in c.execute('SELECT * FROM posts WHERE demo=0') if same_event(p,data)]
+                        if peers:
+                            if len(peers)!=1:reject('ambiguous duplicate event',title);continue
+                            old=peers[0]
+                            legacy=c.execute('SELECT url,signature FROM v11_identity WHERE post_id=?',(old['id'],)).fetchone()
+                            if not legacy or allowed(legacy[0]) or sig(old)!=legacy[1]:reject('existing post/manual edit/duplicate',title);continue
+                            ref=(old['id'],legacy[1]);row=old
+                            print('REBIND EXISTING ID:',old['id'],flush=True)
                     if row:
                         if sig(row)!=ref[1] or not same_event(row,data):reject('manual edit or identity change',title);continue
                         if sig(row)!=sig(data):
@@ -825,12 +944,14 @@ def scan(db,full=False):
                     c.execute('INSERT OR REPLACE INTO v11_identity VALUES(?,?,?)',(target,pid,sig(data)))
                     c.execute('INSERT OR REPLACE INTO auto_fact_posts VALUES(?,?,?)',(target,data['category'],pid))
                     c.execute('INSERT OR REPLACE INTO v12_verified VALUES(?,?)',(pid,time.time()))
+                    verified_count+=1
             except Exception as ex:
                 schedule_retry(target);reject('fetch/parser error: '+type(ex).__name__+' '+str(ex)[:80],title)
             finally:
                 progress=f'V21: {index}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+(' | Recent: '+'; '.join(examples[-5:]) if examples else '')
                 with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),progress))
-        msg=f'V23: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
+        if checked_count and not verified_count:raise ValueError('No articles passed verification in this batch; existing live deployment preserved')
+        msg=f'V30: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
     except Exception as ex:msg='Scan skipped: '+type(ex).__name__+' '+str(ex)[:300]
     finally:
         try:
@@ -862,28 +983,16 @@ def worker(db):
 
 
 def diagnose_import():
-    targets=[('BPSC AEDO Recruitment 2026 Online Form','Latest Jobs','https://www.fastjobsearchers.com/br/bpsc-aedo-recruitment-2026'),('UPSC CDS 1 Exam 2027 Online Form','Latest Jobs','https://www.fastjobsearchers.com/job/upsc-cds-1-exam-2027')]
-    report=[]
-    def emit(*parts):
-        line=' '.join(str(x) for x in parts);report.append(line);print(line,flush=True)
-    emit('V21 real HTML diagnostic',india_today())
     robot=RobotFileParser();robot.set_url(urljoin(SOURCES[0][1],'/robots.txt'))
     try:robot.parse(fetch(robot.url,300000).splitlines())
     except Exception as exc:
         if getattr(exc,'code',None)==404:robot.parse([])
-        else:emit('ROBOTS ERROR:',repr(exc));return '\n'.join(report)
-    for title,cat,target in targets:
-        emit('\nARTICLE:',target)
-        if not robot.can_fetch(AGENT,target):emit('ROBOTS DISALLOWED');continue
+        else:print('ROBOTS ERROR:',type(exc).__name__,str(exc));return
+    if not robot.can_fetch(AGENT,SOURCES[0][1]):print('ROBOTS DISALLOWED');return
+    items=extract(fetch(SOURCES[0][1]),SOURCES[0]);print('RESULTBHARAT DISCOVERED:',len(items),flush=True)
+    for title,cat,target in items[:3]:
+        if not robot.can_fetch(AGENT,target):continue
+        time.sleep(max(2,robot.crawl_delay(AGENT) or 0,(robot.request_rate(AGENT).seconds/max(1,robot.request_rate(AGENT).requests)) if robot.request_rate(AGENT) else 0))
         try:
-            time.sleep(max(2,robot.crawl_delay(AGENT) or 0, (robot.request_rate(AGENT).seconds / max(1,robot.request_rate(AGENT).requests)) if robot.request_rate(AGENT) else 0))
-            html=fetch(target);emit('HTML bytes:',len(html.encode('utf-8')))
-            root=Tree(html).root
-            heads=[n.text() for n in walk(root) if n.tag=='h1'];emit('H1:',heads)
-            emit('Section headings:',[(n.tag,n.text()[:120]) for n in walk(root) if n.tag in ('h2','h3','h4','h5','h6')][:50])
-            links=article_links(root,heads[0] if heads else title,cat,target);emit('Recognized official links:',links);emit('Raw official-domain anchors:',[(n.text()[:100],authority_url(n.attrs.get('href',''),target)) for n in root.walk() if n.tag=='a' and authority_url(n.attrs.get('href',''),target)][:70]);emit('Raw anchor labels:',[(n.text()[:80],urlsplit(urljoin(target,n.attrs.get('href',''))).hostname) for n in root.walk() if n.tag=='a'][:100])
-            try:
-                data=facts(html,title,cat,target);obj=json.loads(data['details'][4:]);emit('PARSE PASS:',data['title']);emit('Fields:',{k:len(v) for k,v in obj['groups'].items()});emit('Table rows:',[(t['section'],len(t['rows'])) for t in obj['tables']]);emit('Action link:',data['apply_url']);emit('LIVE LINK:',live_link(data['apply_url']))
-            except Exception as exc:emit('PARSE FAIL:',type(exc).__name__,str(exc))
-        except Exception as exc:emit('FETCH FAIL:',type(exc).__name__,str(exc))
-    return '\n'.join(report)
+            d=facts(fetch(target),title,cat,target);audit_facts(d);print('PARSE PASS:',d['title'],'LINK REACHABLE:',live_link(d['apply_url']),flush=True)
+        except Exception as exc:print('PARSE FAIL:',title,type(exc).__name__,str(exc),flush=True)
