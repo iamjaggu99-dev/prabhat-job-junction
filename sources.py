@@ -694,8 +694,10 @@ def init_strict(db):
         c.execute('CREATE TABLE IF NOT EXISTS v12_verified(post_id INTEGER PRIMARY KEY,checked REAL NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS v21_retry(url TEXT PRIMARY KEY,attempts INTEGER NOT NULL,due REAL NOT NULL)')
 
+# V23 cloud scan observability
 def scan(db,full=False):
     if not LOCK.acquire(False):return False
+    print('SCAN START: source discovery',flush=True)
     name,url,state=SOURCES[0];msg='';added=changed=0; reasons=defaultdict(int); examples=[];cache={}; diagnostic=[]
     def reject(reason,title=''):
         print('SKIP:', title, '|', reason,flush=True)
@@ -716,7 +718,7 @@ def scan(db,full=False):
         robot=RobotFileParser();robot.set_url(urljoin(url,'/robots.txt'))
         try:robot.parse(fetch(robot.url,300000).splitlines())
         except Exception as ex:
-            if getattr(ex,'code',None)!=404:raise ValueError('robots.txt unavailable; scan skipped')
+            if getattr(ex,'code',None)!=404:raise ValueError('robots.txt unavailable: '+type(ex).__name__+' '+str(ex)[:180]) from ex
             robot.parse([])
         if not robot.can_fetch(AGENT,url):raise ValueError('Source does not permit scan')
         items={x[2]:x for x in extract(fetch(url),SOURCES[0])}
@@ -732,8 +734,13 @@ def scan(db,full=False):
             c.execute('CREATE TABLE IF NOT EXISTS v11_identity(url TEXT PRIMARY KEY,post_id INTEGER NOT NULL UNIQUE,signature TEXT NOT NULL)')
             last=dict(c.execute('SELECT url,checked FROM v11_checked'))
             retries={r[0]:(r[1],r[2]) for r in c.execute('SELECT url,attempts,due FROM v21_retry')}
-        batch=select_batch(list(items.values()),last,limit=len(items) if full else 12,retries=retries)
+        batch=select_batch(list(items.values()),last,limit=len(items) if full else 30,retries=retries)
+        print(f'SCAN DISCOVERY: {len(items)} links; {len(batch)} selected',flush=True)
+        started=time.monotonic(); checked_count=0
         for index,(title,cat,target) in enumerate(batch,1):
+            if not full and time.monotonic()-started>=150:
+                print('SCAN BUDGET: remaining articles deferred to future rotating batches',flush=True);break
+            checked_count=index
             print('Checking:',title,flush=True)
             try:
                 if not robot.can_fetch(AGENT,target):
@@ -787,8 +794,8 @@ def scan(db,full=False):
             finally:
                 progress=f'V21: {index}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+(' | Recent: '+'; '.join(examples[-5:]) if examples else '')
                 with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),progress))
-        msg=f'V21: {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
-    except Exception as ex:msg='Scan skipped: '+str(ex)[:150]
+        msg=f'V23: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
+    except Exception as ex:msg='Scan skipped: '+type(ex).__name__+' '+str(ex)[:300]
     finally:
         try:
             with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),msg))
@@ -807,7 +814,8 @@ def scan(db,full=False):
                     print('Public HTML diagnostic:',path,flush=True)
                 except Exception as ex:print('Diagnostic error:',ex,flush=True)
         finally:LOCK.release()
-    return True
+    print('SCAN REPORT:',msg,flush=True)
+    return not msg.startswith('Scan skipped:')
 
 def worker(db):
     time.sleep(3)

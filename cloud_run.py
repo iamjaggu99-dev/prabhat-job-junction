@@ -17,7 +17,7 @@ with closing(app.db()) as c:
         if mode=='hide':c.execute('INSERT OR IGNORE INTO cloud_hidden VALUES(?)',(pid,))
         else:c.execute('DELETE FROM cloud_hidden WHERE id=?',(pid,))
         c.commit()
-if mode=='scan':app.sources.scan(app.db)
+scan_ok=app.sources.scan(app.db) if mode=='scan' else True
 # A hidden post stays hidden even when its source is refreshed. Keep importer signatures unchanged.
 app.PUBLIC_SQL += ' AND id NOT IN (SELECT id FROM cloud_hidden)'
 with closing(app.db()) as c:
@@ -33,7 +33,9 @@ with closing(app.db()) as c:
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:f.write('\n'.join(summary)+'\n')
     print('Visible posts:',count)
+    if status: print('SOURCE STATUS:',status[0],status[1],flush=True)
 if mode=='list':sys.exit(0)
+if not scan_ok:raise SystemExit('SOURCE SCAN FAILED: existing live deployment preserved; see SCAN REPORT above')
 if not count:
     with closing(app.db()) as c:
         # Permit a genuinely empty site after expiry or explicit moderation. Don't replace it if
