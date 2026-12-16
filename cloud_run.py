@@ -1,0 +1,60 @@
+import os,sys,sqlite3,hashlib,zipfile,json,re,subprocess,shutil
+from pathlib import Path
+from contextlib import closing
+ROOT=Path(__file__).resolve().parent
+os.chdir(ROOT)
+os.environ['PORTAL_DB']=str(ROOT/'state.db')
+import app,exporter
+from html import escape
+app.init()
+mode=os.environ.get('ADMIN_ACTION','scan') or 'scan'
+if mode not in {'scan','hide','restore','list','deploy'}:raise SystemExit('Invalid action')
+with closing(app.db()) as c:
+    c.execute('CREATE TABLE IF NOT EXISTS cloud_hidden(id INTEGER PRIMARY KEY)');c.commit()
+    if mode in ('hide','restore'):
+        pid=int(os.environ.get('POST_ID',''))
+        if not c.execute('SELECT 1 FROM posts WHERE id=?',(pid,)).fetchone():raise SystemExit('Unknown post ID')
+        if mode=='hide':c.execute('INSERT OR IGNORE INTO cloud_hidden VALUES(?)',(pid,))
+        else:c.execute('DELETE FROM cloud_hidden WHERE id=?',(pid,))
+        c.commit()
+if mode=='scan':app.sources.scan(app.db)
+# A hidden post stays hidden even when its source is refreshed. Keep importer signatures unchanged.
+app.PUBLIC_SQL += ' AND id NOT IN (SELECT id FROM cloud_hidden)'
+with closing(app.db()) as c:
+    rows=c.execute('SELECT id,title,category,deadline FROM posts WHERE '+app.PUBLIC_SQL+' ORDER BY id DESC',(app.today(),)).fetchall()
+    hidden=c.execute('SELECT p.id,p.title FROM cloud_hidden h JOIN posts p ON h.id=p.id ORDER BY p.id DESC').fetchall()
+    status=c.execute('SELECT checked,message FROM source_status ORDER BY checked DESC LIMIT 1').fetchone()
+    count=len(rows)
+    def clean(s):return str(s or '').replace('|','\\|').replace('\n',' ').replace('<','&lt;').replace('>','&gt;')
+    summary=['# Online management — PRABHAT JOB JUNCTION',f'Public updates: **{count}**',f'Action: {mode}', '', '| ID | Title | Category | Deadline |','|---:|---|---|---|']
+    summary += ['| '+ ' | '.join(clean(x) for x in r)+' |' for r in rows[:500]]
+    summary += ['','## Manually hidden posts']+[f'- {r[0]}: {clean(r[1])}' for r in hidden]
+    if status:summary += ['','## Scanner status',clean(status[0])+' — '+clean(status[1])]
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:f.write('\n'.join(summary)+'\n')
+    print('Visible posts:',count)
+if mode=='list':sys.exit(0)
+if not count:
+    with closing(app.db()) as c:
+        # Permit a genuinely empty site after expiry or explicit moderation. Don't replace it if
+        # the only reason for zero is a failed verification of otherwise eligible records.
+        remaining=c.execute("SELECT count(*) FROM posts WHERE published=1 AND demo=0 AND id NOT IN (SELECT id FROM cloud_hidden) AND CASE WHEN category IN ('Latest Jobs','Bihar Jobs','Admissions','Scholarships','Government Schemes') THEN COALESCE(deadline,'')<>'' AND date(deadline)>=? ELSE date(created)>=date('now','+5 hours','+30 minutes','-90 days') END",(app.today(),)).fetchone()[0]
+    if remaining:raise SystemExit('Zero verified posts: deployment stopped to protect existing website. Review scan.')
+    os.environ['ALLOW_EMPTY_EXPORT']='1' 
+archive=ROOT/'public.zip';exporter.make(ROOT,archive)
+public=ROOT/'public'
+if public.exists():shutil.rmtree(public)
+public.mkdir()
+hash_=hashlib.sha256()
+with zipfile.ZipFile(archive) as z:
+    for name in sorted(z.namelist()):
+        if not re.fullmatch(r'(?:index|about|contact|official-portals|404|privacy|terms)\.html|post/\d+\.html|static/(?:style\.css|bihar-v16\.css|v21\.css|app\.js|public\.js|public\.css|logo\.svg)|robots\.txt|sitemap\.xml|_headers',name):raise RuntimeError('Unexpected export file '+name)
+        data=z.read(name);dest=public/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
+        if name=='index.html':data=re.sub(rb'Last published snapshot: [^<]+',b'Last published snapshot',data)
+        hash_.update(name.encode()+b'\0'+hashlib.sha256(data).digest())
+# Record only on deployment success in the workflow.
+(ROOT/'new.sha256').write_text(hash_.hexdigest())
+old=(ROOT/'deployed.sha256').read_text().strip() if (ROOT/'deployed.sha256').exists() else ''
+if os.environ.get('GITHUB_OUTPUT'):
+    with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('changed='+str(mode=='deploy' or old!=hash_.hexdigest()).lower()+'\n')
+print('Export ready:',count,'posts')

@@ -1,0 +1,10 @@
+{
+  "name": "prabhat-job-junction",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}

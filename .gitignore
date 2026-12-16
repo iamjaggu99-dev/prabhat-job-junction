@@ -1,0 +1,12 @@
+public/
+public.zip
+new.sha256
+__pycache__/
+*.db-wal
+*.db-shm
+*.db-journal
+IMPORT-FAILURES.zip
+IMPORT-DIAGNOSTIC.txt
+.env*
+.wrangler/
+node_modules/
