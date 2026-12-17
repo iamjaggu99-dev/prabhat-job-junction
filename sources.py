@@ -7,8 +7,8 @@ from urllib.robotparser import RobotFileParser
 from datetime import datetime,timezone,date,timedelta
 from collections import defaultdict
 from difflib import SequenceMatcher
-SOURCES=(('ResultBharat','https://www.resultbharat.com/','India'),)
-HOSTS={'www.resultbharat.com','resultbharat.com'}
+SOURCES=(('SarkariResult','https://www.sarkariresult.com/','India'),)
+HOSTS={'www.sarkariresult.com','sarkariresult.com'}
 AGENT='PrabhatJobJunction/21.0'
 LOCK=threading.Lock()
 APPLICATION_CATS={'Latest Jobs','Bihar Jobs','Admissions','Scholarships','Government Schemes'}
@@ -462,8 +462,127 @@ def rb_normalize(html,discovered,cat,target):
     return '<h1>'+esc(title)+'</h1><div class="post-date">'+esc(stamp)+'</div><div class="job-body"><div class="job-main">'+''.join(chunks)+'</div><div class="job-footer"><h3>'+esc(title)+'</h3><table class="job-table-link">'+''.join(linkrows)+'</table></div></div>'
 
 
+# V34 SarkariResult discovery and scoped structured article adapter
+SR_ROOT='https://www.sarkariresult.com/'
+SR_SECTIONS={'result':'Results','admit card':'Admit Cards','latest job':'Latest Jobs','answer key':'Answer Keys','syllabus':'Syllabus','admission':'Admissions','certificate':'','outsourcing / offline jobs':'Latest Jobs','important':''}
+SR_ALTS={}
+def sr_has(n,c):return c in n.attrs.get('class','').split()
+def sr_extract(html,source):
+    root=Tree(html).root
+    bodies=[n for n in root.walk() if sr_has(n,'entry-content')]
+    if len(bodies)!=1:raise ParseReject('SarkariResult homepage content missing or ambiguous')
+    buckets={}; counts={}
+    for parent in walk(bodies[0]):
+        heads=[n for n in parent.children if isinstance(n,Node) and n.tag in ('p','h2','h3') and sr_has(n,'gb-headline') and n.text().casefold() in SR_SECTIONS]
+        if len(heads)!=1:continue
+        key=heads[0].text().casefold();counts.setdefault(key,0)
+        for li in walk(parent):
+            if li.tag!='li':continue
+            for a in walk(li):
+                if a.tag!='a':continue
+                title=clean(a.text());u=urlsplit(urljoin(SR_ROOT,a.attrs.get('href','')))
+                if not allowed(u.geturl()):
+                    print('V34 EXTERNAL LISTING (not fetched):',title,flush=True);continue
+                if u.query or not re.fullmatch(r'/[A-Za-z0-9-]+/[A-Za-z0-9-]+/?',u.path) or len(title)<12 or BAD.search(title):continue
+                counts[key]+=1
+                target=SR_ROOT.rstrip('/')+u.path.rstrip('/')+'/'
+                cat=SR_SECTIONS[key]
+                if key=='important':cat=cat_for(title)
+                if key=='certificate':cat='' # no public certificate category in this portal
+                if cat=='Latest Jobs' and cat_for(title) in ('Admissions','Scholarships','Government Schemes'):cat=cat_for(title)
+                if key=='outsourcing / offline jobs' and re.search(r'offline|walk.in',title,re.I):cat='' # no offline application model
+                buckets.setdefault(target,[]).append((title[:250],cat,target))
+    if not counts:raise ParseReject('No known homepage sections found')
+    SR_ALTS.clear();SR_ALTS.update(buckets)
+    print('V34 HOME:',sum(counts.values()),'listing entries;',len(buckets),'unique URLs;',counts,flush=True)
+    result=[]
+    for u,items in buckets.items():
+        usable=[x for x in items if x[1]]
+        if not usable:
+            print('V34 UNSUPPORTED:',items[0][0],flush=True);continue
+        result.append(usable[0])
+    return result
+
+def sr_label(t):return re.sub(r'^[^\w]+|[^\w]+$','',clean(t)).strip()
+def sr_normalize(html,discovered,cat,target):
+    from html import escape as esc
+    root=Tree(html).root
+    bodies=[n for n in root.walk() if sr_has(n,'entry-content')]
+    if len(bodies)!=1:raise ParseReject('SarkariResult article content missing or ambiguous')
+    body=bodies[0]
+    heads=[n for n in root.walk() if n.tag=='h1' and sr_has(n,'entry-title')]
+    if not heads:heads=[n for n in root.walk() if n.tag=='h1']
+    if len(heads)!=1:raise ParseReject('SarkariResult primary article title missing or ambiguous')
+    title=clean(heads[0].text()); actual=cat_for(title)
+    if re.search(r'\brecruitment\b|\bvacancy\b|\bbharti\b',title,re.I) and not re.search(r'admit card|result|answer key',title,re.I):actual='Latest Jobs'
+    options=SR_ALTS.get(target,[(discovered,cat,target)])
+    matching=[(t,c) for t,c,_ in options if c and (not actual or cat_key(c)==cat_key(actual)) and relevant_heading(t,title)]
+    if not matching:raise ParseReject('Listing and primary article stage/title disagree')
+    discovered,cat=matching[0]
+    meta=[n.attrs.get('content','') for n in root.walk() if n.tag=='meta' and n.attrs.get('property') in ('article:modified_time','og:updated_time','article:published_time')]
+    modified=[n.attrs.get('content','') for n in root.walk() if n.tag=='meta' and n.attrs.get('property')=='article:modified_time']
+    stamp=next((parse_day(t) for t in modified+meta if parse_day(t)),'')
+    chunks=[]; linkrows=[]; section=''; in_links=False; done=False; marker=False; seen=set()
+    def put(g,t):
+        t=clean(t)
+        if t and not BAD.search(t) and len(t)<=1500:chunks.append('<h3>'+esc(g)+'</h3><p>'+esc(rb_date_line(t) if g=='Important dates' else t)+'</p>')
+    def group(t):
+        t=sr_label(t)
+        if re.fullmatch(r'(?:some )?(?:useful important|important useful|useful|important|official|download)\s+links?(?:\s+section)?',t,re.I):return 'Important links'
+        return section_type(t) if len(t)<=110 else ''
+    def setgroup(g):
+        nonlocal section,in_links,marker
+        if g=='Important links':in_links=True;marker=True;section=''
+        elif not in_links:section=g
+    def visit(n):
+        nonlocal section,done,in_links,stamp
+        if done or skip_node(n):return
+        h=n.text() if n.tag in ('h1','h2','h3','h4','h5','h6','strong','b','p','td','th') else ''
+        if n.tag in ('h1','h2','h3','h4','h5','h6'):
+            if re.search(r'frequently asked|\bfaq\b|related (?:jobs|posts)|latest updates|disclaimer',h,re.I):done=True;return
+            g=group(h)
+            if g:setgroup(g)
+            elif not in_links:section=''
+            return
+        if n.tag in ('strong','b','p','td','th') and h and len(h)<=80 and not any(x.tag in ('li','ul','ol','a','tr','table') for x in list(n.walk())[1:]):
+            g=group(h)
+            if g and (':' not in h or g=='Important links') and (not in_links or g=='Important links'):setgroup(g);return
+        if n.tag=='tr':
+            cells=[x for x in n.children if isinstance(x,Node) and x.tag in ('td','th')]
+            if len(cells)>=2 and not any(x.tag=='tr' for c in cells for x in list(c.walk())[1:]):
+                if in_links:
+                    label=cells[0].text()
+                    if safe_fact(label) and not re.search(r'\b(?:soon|not active|closed|expired)\b',label,re.I):
+                        for c in cells[1:]:
+                            for a in walk(c):
+                                if a.tag!='a' or re.search(r'\b(?:soon|not active|closed|expired)\b',a.text(),re.I):continue
+                                u=authority_url(a.attrs.get('href',''),target)
+                                if u and (label,u) not in seen:
+                                    seen.add((label,u));linkrows.append('<tr><td>'+esc(label)+'</td><td><a href="'+esc(u,quote=True)+'">'+esc(a.text()[:180])+'</a></td></tr>')
+                    return
+                if section and not any(x.tag in ('h1','h2','h3','h4','h5','h6','ul','ol','a') or (x.tag in ('strong','b','p','td','th') and group(x.text())) for c in cells for x in c.walk()):
+                    vals=[c.text() for c in cells]
+                    if all(safe_fact(t) for t in vals):
+                        if len(vals)==2:put(section,vals[0]+': '+vals[1])
+                        else:chunks.append('<h3>'+esc(section)+'</h3><table><tr>'+''.join('<'+c.tag+'>'+esc(v)+'</'+c.tag+'>' for c,v in zip(cells,vals))+'</tr></table>')
+                    return
+        if n.tag in ('li','p','td','th') and not any(x.tag in ('li','p','div','table','tr','td','th','h1','h2','h3','h4','h5','h6','ol','ul') for x in list(n.walk())[1:]):
+            t=n.text()
+            if not stamp:
+                m=re.search(r'\b(?:Post Date|Last Updated|Updated On|Post Update)\s*[:\-]?\s*(.+)',t,re.I)
+                if m:stamp=parse_day(m[1])
+            if section and not in_links and not any(x.tag=='a' for x in n.walk()):put(section,t)
+            return
+        for x in n.children:
+            if isinstance(x,Node):visit(x)
+    visit(body)
+    if not marker or not linkrows:raise ParseReject('SarkariResult official action table missing; marker='+str(marker)+' rows='+str(len(linkrows)))
+    normalized='<h1>'+esc(title)+'</h1><div class="post-date">'+esc(stamp)+'</div><div class="job-body"><div class="job-main">'+''.join(chunks)+'</div><div class="job-footer"><h3>'+esc(title)+'</h3><table class="job-table-link">'+''.join(linkrows)+'</table></div></div>'
+    return normalized,discovered,cat
+
+
 def extract(html,source):
-    return rb_extract(html,source)
+    return sr_extract(html,source)
 
 def section_type(h):
     h=h.casefold()
@@ -587,7 +706,7 @@ def bihar_eligibility(state,lines):
     return 'check'
 
 def facts(html,discovered,cat,target):
-    html=rb_normalize(html,discovered,cat,target)
+    html,discovered,cat=sr_normalize(html,discovered,cat,target)
     root=Tree(html).root; heads=[n.text() for n in walk(root) if n.tag=='h1']
     if len(heads)!=1:raise ParseReject(f"Expected one article heading; found {len(heads)}")
     title=re.sub(r'\s+(?:https?://)?(?:[a-z0-9-]+\.)+(?:in|com|org|gov)(?:/\S*)?\s*$','',heads[0],flags=re.I).strip()
@@ -993,7 +1112,7 @@ def scan(db,full=False):
                 progress=f'V21: {index}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+(' | Recent: '+'; '.join(examples[-5:]) if examples else '')
                 with db() as c:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,datetime.now(timezone.utc).isoformat(timespec='seconds'),progress))
         if checked_count and not verified_count:raise ValueError('No articles passed verification in this batch; existing live deployment preserved')
-        msg=f'V33: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
+        msg=f'V34: {checked_count}/{len(batch)} checked; {added} published; {changed} updated; {len(items)} discovered. '+ '; '.join(f'{k}: {v}' for k,v in reasons.items())+(' | Examples: '+'; '.join(examples) if examples else '')
     except Exception as ex:msg='Scan skipped: '+type(ex).__name__+' '+str(ex)[:300]
     finally:
         try:
@@ -1031,7 +1150,7 @@ def diagnose_import():
         if getattr(exc,'code',None)==404:robot.parse([])
         else:print('ROBOTS ERROR:',type(exc).__name__,str(exc));return
     if not robot.can_fetch(AGENT,SOURCES[0][1]):print('ROBOTS DISALLOWED');return
-    items=extract(fetch(SOURCES[0][1]),SOURCES[0]);print('RESULTBHARAT DISCOVERED:',len(items),flush=True)
+    items=extract(fetch(SOURCES[0][1]),SOURCES[0]);print('SARKARIRESULT DISCOVERED:',len(items),flush=True)
     for title,cat,target in items[:3]:
         if not robot.can_fetch(AGENT,target):continue
         time.sleep(max(2,robot.crawl_delay(AGENT) or 0,(robot.request_rate(AGENT).seconds/max(1,robot.request_rate(AGENT).requests)) if robot.request_rate(AGENT) else 0))

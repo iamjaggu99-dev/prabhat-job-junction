@@ -1,0 +1,19 @@
+name: V34 Full SarkariResult Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prabhat-v34-preview
+  cancel-in-progress: false
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Full discovery and verification in disposable database
+        run: python v34_preview.py
