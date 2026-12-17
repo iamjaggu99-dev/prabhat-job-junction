@@ -1,0 +1,19 @@
+name: V35 Official Sources Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prabhat-v35-preview
+  cancel-in-progress: false
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Official board discovery and safe preview
+        run: python -u v35_preview.py

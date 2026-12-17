@@ -1157,3 +1157,9 @@ def diagnose_import():
         try:
             d=facts(fetch(target),title,cat,target);audit_facts(d);print('PARSE PASS:',d['title'],'LINK REACHABLE:',live_link(d['apply_url']),flush=True)
         except Exception as exc:print('PARSE FAIL:',title,type(exc).__name__,str(exc),flush=True)
+
+
+# V35 official source binding: retired private portal scanner is never called.
+from official_sources import SOURCES, scan
+def diagnose_import():
+    print("V35: run v35_preview.py to diagnose official sources only")
