@@ -1,0 +1,23 @@
+name: V36 Official PDF Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prabhat-v36-preview
+  cancel-in-progress: false
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PDF and OCR tools
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng
+      - name: Official PDF discovery and safe preview
+        env:
+          V36_PDF_PREVIEW: "1"
+        run: python -u v35_preview.py

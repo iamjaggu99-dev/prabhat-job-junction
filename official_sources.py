@@ -177,7 +177,11 @@ def scan(db,full=False,*,preview=False):
     now=datetime.now(IST); results={}; reviews=[]; failed=[]
     for name,base,state in SOURCES:
         try:
-            posts,r=parse(name,base,state,board(base),now);results[name]=posts;reviews+=r
+            posts,r=parse(name,base,state,board(base),now)
+            if preview and os.environ.get("V36_PDF_PREVIEW")=="1":
+                from official_pdf_v36 import enrich
+                posts,r=enrich(name,base,state,posts,r,now)
+            results[name]=posts;reviews+=r
             print('V35 SOURCE:',name,'eligible candidates:',sum(not p['closed'] for p in posts),'review:',len(r),flush=True)
         except Exception as e:
             failed.append(name); print('V35 SOURCE FAILED:',name,type(e).__name__,str(e)[:180],flush=True)
