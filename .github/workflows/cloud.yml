@@ -38,8 +38,40 @@ jobs:
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           test -n "$CF_TOKEN" && test -n "$CF_ACCOUNT" || { echo 'Set Cloudflare secrets first'; exit 1; }
+      - name: Check official scan interval
+        id: official_due
+        if: env.ADMIN_ACTION == 'scan'
+        shell: bash
+        run: |
+          python - <<'PYCODE'
+          import os, sqlite3
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from contextlib import closing
+          due = not Path('SCAN_PAUSED').exists()
+          if due:
+              with closing(sqlite3.connect(Path('state.db').resolve().as_uri()+'?mode=ro', uri=True)) as c:
+                  row=c.execute("SELECT checked FROM source_status WHERE name='NTA'").fetchone()
+              if row:
+                  try:
+                      last=datetime.fromisoformat(row[0])
+                      if last.tzinfo is not None:
+                          age=(datetime.now(timezone.utc)-last).total_seconds()
+                          due=not (0<=age<3600)
+                  except (ValueError,TypeError):
+                      pass
+          print('V37 NTA scan due:',due)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write('due='+str(due).lower()+'\n')
+          PYCODE
+      - name: Install official PDF and OCR tools
+        if: env.ADMIN_ACTION == 'scan' && steps.official_due.outputs.due == 'true'
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng
       - name: Scan, manage and export
         id: export
+        if: env.ADMIN_ACTION != 'scan' || steps.official_due.outputs.due == 'true'
+        env:
+          V37_NTA_LIVE: "1"
         run: python cloud_run.py
       - uses: actions/setup-node@v4
         if: steps.export.outputs.changed == 'true'

@@ -174,11 +174,16 @@ def parse(name,base,state,html,now):
 
 def scan(db,full=False,*,preview=False):
     if not preview and (ROOT/'SCAN_PAUSED').exists():print('V35 PAUSED',flush=True);return False
+    # V37 production: NTA release notices only
+    live = not preview and os.environ.get("V37_NTA_LIVE") == "1"
+    if not preview and not live:
+        print("V37 production flag missing; refusing import",flush=True);return False
     now=datetime.now(IST); results={}; reviews=[]; failed=[]
     for name,base,state in SOURCES:
+        if live and name!="NTA":continue
         try:
             posts,r=parse(name,base,state,board(base),now)
-            if preview and os.environ.get("V36_PDF_PREVIEW")=="1":
+            if live or (preview and os.environ.get("V36_PDF_PREVIEW")=="1"):
                 from official_pdf_v36 import enrich
                 posts,r=enrich(name,base,state,posts,r,now)
             results[name]=posts;reviews+=r
@@ -214,6 +219,10 @@ def scan(db,full=False,*,preview=False):
                     c.execute('INSERT OR REPLACE INTO auto_fact_posts VALUES(?,?,?)',('official:v35:'+key,f['category'],pid))
                     c.execute('INSERT OR REPLACE INTO v12_verified VALUES(?,?)',(pid,time.time()))
                 # Do not treat disappearance from a paginated board as cancellation.
+            if live and "NTA" in results:
+                cutoff=(now.date()-timedelta(days=14)).isoformat()
+                expired=c.execute("UPDATE posts SET published=0 WHERE published=1 AND date(created)<? AND id IN (SELECT post_id FROM v35_official WHERE source='NTA')",(cutoff,)).rowcount
+                closed+=expired
             msg=f'V35 {added} published; {updated} updated; {closed} closed; {len(reviews)} review; {len(failed)} sources failed'
             for name in results:c.execute('INSERT OR REPLACE INTO source_status VALUES(?,?,?)',(name,now.isoformat(),msg))
             c.commit()
